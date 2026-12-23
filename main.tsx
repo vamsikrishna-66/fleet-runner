@@ -6,6 +6,8 @@ type Job = {id:string, state:string, worker?:string, attempt:string, task:string
 function Dashboard() {
   const [jobs, setJobs] = useState<Job[]>([])
   const [offline, setOffline] = useState(false)
+  const [pending, setPending] = useState<{task:string, key:string} | null>(null)
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   useEffect(() => {
     let stopped = false
@@ -24,22 +26,41 @@ function Dashboard() {
     poll()
     return () => {stopped = true; clearTimeout(timer)}
   }, [])
-  async function submit(task: string) {
+  async function submit(task: string, key = Array.from(
+    crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")
+  ).join("")) {
+    setBusy(true)
+    setError("")
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 8000)
     try {
-      const response = await fetch("/jobs/"+task, {method:"POST", headers:{"X-Fleet":"1"}})
-      if (!response.ok) throw Error()
-      setError("")
+      const response = await fetch("/jobs/"+task, {
+        method:"POST", signal:controller.signal,
+        headers:{"X-Fleet":"1", "Idempotency-Key":key}
+      })
+      if (response.status === 400 || response.status === 409) {
+        setError("Request rejected. Check history before starting a new run.")
+      } else if (!response.ok) throw Error()
+      setPending(null)
     } catch {
-      setError("Dispatch failed. Check history before resubmitting.")
+      setPending({task,key})
+      setError("No confirmation for "+task+". Retry to recover the same run.")
+    } finally {
+      clearTimeout(timer)
+      setBusy(false)
     }
   }
   return <main>
     <h1>Fleet Runner</h1>
     <p>Start a test · Three attempts per run</p>
     {["smoke","slow","retry","failure"].map(t =>
-      <button key={t} onClick={()=>submit(t)}>Run {t}</button>)}
+      <button disabled={busy || !!pending} key={t} onClick={()=>submit(t)}>Run {t}</button>)}
     {offline && <p role="alert">Queue unavailable. Showing last known state.</p>}
     {error && <p role="alert">{error}</p>}
+    {pending && <>
+      <button disabled={busy} onClick={()=>submit(pending.task,pending.key)}>Retry dispatch</button>
+      <button disabled={busy} onClick={()=>{setPending(null); setError("")}}>Dismiss</button>
+    </>}
     <h2>Recent runs · {jobs.length}</h2>
     {!jobs.length && !offline && <p>Choose a test to see worker activity.</p>}
     {jobs.map(j => <article key={j.id}>

@@ -1,5 +1,6 @@
 """One Redis script per state transition. The sorted set tracks lease deadlines."""
 import os
+import re
 import uuid
 import redis
 
@@ -8,17 +9,35 @@ db = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://localhost:6379/0"),
 TASKS = ("smoke", "retry", "failure", "slow")
 enqueue = db.register_script("""
 local id = ARGV[1]
+local request = ARGV[3]
+if request ~= '' then
+  local prior = redis.call('HGET','fleet:requests',request)
+  if prior then
+    if redis.call('HGET',prior,'task') ~= ARGV[2] then return false end
+    return prior
+  end
+end
 redis.call('HSET', id, 'id',id,'task',ARGV[2],'state','queued','attempt',0)
 redis.call('LPUSH','fleet:history',id)
 redis.call('RPUSH','fleet:ready',id)
+if request ~= '' then redis.call('HSET','fleet:requests',request,id) end
 return id
 """)
 
 
-def submit(task):
+class RequestConflict(Exception):
+    pass
+
+
+def submit(task, request=None):
     if task not in TASKS:
         raise ValueError("unknown task")
-    return enqueue(args=["fleet:job:" + uuid.uuid4().hex, task])
+    if request is not None and not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request):
+        raise ValueError("invalid Idempotency-Key")
+    key = enqueue(args=["fleet:job:" + uuid.uuid4().hex, task, request or ""])
+    if key is None:
+        raise RequestConflict("Idempotency-Key already used for a different task")
+    return key
 
 
 TRANSITION = """
@@ -62,11 +81,20 @@ return 1
 """)
 
 
+# Read each state and its events in one bounded snapshot.
+snapshot = db.register_script("""
+local rows = {}
+for _,id in ipairs(redis.call('LRANGE','fleet:history',0,49)) do
+  local fields = redis.call('HMGET',id,'id','task','state','attempt','worker')
+  table.insert(rows,{fields,redis.call('LRANGE',id..':events',0,-1)})
+end
+return rows
+""")
+
+
 def history():
-    rows = []
-    for key in db.lrange("fleet:history", 0, 49):
-        row = db.hgetall(key)
-        row.pop("token", None)
-        row["events"] = db.lrange(key + ":events", 0, -1)
-        rows.append(row)
-    return rows
+    names = ("id", "task", "state", "attempt", "worker")
+    return [
+        dict({k: v for k, v in zip(names, fields) if v is not None}, events=events)
+        for fields, events in snapshot()
+    ]

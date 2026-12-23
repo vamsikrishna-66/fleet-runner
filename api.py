@@ -1,7 +1,7 @@
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from redis import RedisError
-from queue_store import history, submit
+from queue_store import RequestConflict, history, submit
 
 
 class API(SimpleHTTPRequestHandler):
@@ -29,9 +29,14 @@ class API(SimpleHTTPRequestHandler):
         if not self.path.startswith("/jobs/") or self.headers.get("X-Fleet") != "1":
             return self.reply(400, "use POST /jobs/task with X-Fleet: 1")
         try:
-            self.reply(202, submit(self.path[6:]))
-        except ValueError:
-            self.reply(400, "unknown test")
+            keys = self.headers.get_all("Idempotency-Key", [])
+            if len(keys) > 1:
+                raise ValueError("multiple Idempotency-Key headers")
+            self.reply(202, submit(self.path[6:], keys[0] if keys else None))
+        except RequestConflict as error:
+            self.reply(409, str(error))
+        except ValueError as error:
+            self.reply(400, str(error))
         except RedisError:
             self.reply(503, "Redis unavailable")
 
